@@ -266,27 +266,29 @@ func (c *Chain) QueryUnreceivedAcknowledgements(ctx core.QueryContext, seqs []ui
 	return res.Sequences, nil
 }
 
+// The acknowledgement commitments of received packets are never deleted, so
+// the list grows with the channel history. The counterparty is asked first
+// which of those acks it has not received yet, and only those are looked up by
+// events (two tx searches each); the commitments are read page by page, so the
+// acks after the first page are not missed.
 func (c *Chain) QueryUnfinalizedRelayAcknowledgements(ctx core.QueryContext, counterparty core.LightClientICS04Querier) (core.PacketInfoList, error) {
-	res, err := c.queryPacketAcknowledgementCommitments(ctx, 0, 1000)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query packet acknowledgement commitments: error=%w height=%v", err, ctx.Height())
+	const pageLimit = 1000
+	var written []uint64
+	for offset := uint64(0); ; {
+		res, err := c.queryPacketAcknowledgementCommitments(ctx, offset, pageLimit)
+		if err != nil {
+			return nil, fmt.Errorf("failed to query packet acknowledgement commitments: error=%w height=%v", err, ctx.Height())
+		}
+		for _, ps := range res.Acknowledgements {
+			written = append(written, ps.Sequence)
+		}
+		if len(res.Acknowledgements) < pageLimit {
+			break
+		}
+		offset += uint64(len(res.Acknowledgements))
 	}
-
-	var packets core.PacketInfoList
-	for _, ps := range res.Acknowledgements {
-		packet, rpHeight, err := c.queryReceivedPacket(ctx, ps.Sequence)
-		if err != nil {
-			return nil, fmt.Errorf("failed to query received packet: error=%w height=%v", err, ctx.Height())
-		}
-		ack, _, err := c.queryWrittenAcknowledgement(ctx, ps.Sequence)
-		if err != nil {
-			return nil, fmt.Errorf("failed to query written acknowledgement: error=%w height=%v", err, ctx.Height())
-		}
-		packets = append(packets, &core.PacketInfo{
-			Packet:          *packet,
-			Acknowledgement: ack,
-			EventHeight:     rpHeight,
-		})
+	if len(written) == 0 {
+		return nil, nil
 	}
 
 	var counterpartyCtx core.QueryContext
@@ -296,11 +298,27 @@ func (c *Chain) QueryUnfinalizedRelayAcknowledgements(ctx core.QueryContext, cou
 		counterpartyCtx = core.NewQueryContext(ctx.Context(), counterpartyH.GetHeight())
 	}
 
-	seqs, err := counterparty.QueryUnreceivedAcknowledgements(counterpartyCtx, packets.ExtractSequenceList())
+	seqs, err := counterparty.QueryUnreceivedAcknowledgements(counterpartyCtx, written)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query counterparty for unreceived acknowledgements: error=%w height=%v", err, counterpartyCtx.Height())
 	}
-	packets = packets.Filter(seqs)
+
+	var packets core.PacketInfoList
+	for _, seq := range seqs {
+		packet, rpHeight, err := c.queryReceivedPacket(ctx, seq)
+		if err != nil {
+			return nil, fmt.Errorf("failed to query received packet: error=%w height=%v", err, ctx.Height())
+		}
+		ack, _, err := c.queryWrittenAcknowledgement(ctx, seq)
+		if err != nil {
+			return nil, fmt.Errorf("failed to query written acknowledgement: error=%w height=%v", err, ctx.Height())
+		}
+		packets = append(packets, &core.PacketInfo{
+			Packet:          *packet,
+			Acknowledgement: ack,
+			EventHeight:     rpHeight,
+		})
+	}
 
 	return packets, nil
 }
