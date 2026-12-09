@@ -300,11 +300,18 @@ func (c *Chain) rawSendMsgs(ctx context.Context, msgs []sdk.Msg) (*sdk.TxRespons
 	return res, true, nil
 }
 
+// commitPollsPerBlock is how many times per block waitForCommit polls the tx.
+const commitPollsPerBlock = 4
+
 func (c *Chain) waitForCommit(ctx context.Context, txHash string) (*coretypes.ResultTx, error) {
 	var resTx *coretypes.ResultTx
 
-	retryInterval := c.AverageBlockTime()
-	maxRetry := uint(c.config.MaxRetryForCommit)
+	// poll at a fixed fraction of the block time: retry-go's default delay is
+	// exponential (1s, 2s, 4s... for a 1s block), which finds a tx committed
+	// after ~2 blocks only at ~3s or later. The attempts are scaled so the
+	// total wait stays MaxRetryForCommit block times.
+	retryInterval := c.AverageBlockTime() / commitPollsPerBlock
+	maxRetry := uint(c.config.MaxRetryForCommit) * commitPollsPerBlock
 
 	if err := retry.Do(func() error {
 		var err error
@@ -327,7 +334,7 @@ func (c *Chain) waitForCommit(ctx context.Context, txHash string) (*coretypes.Re
 			return fmt.Errorf("latest_height(%v) is less than or equal to tx_height(%v) yet", height, resTx.Height)
 		}
 		return nil
-	}, retry.Context(ctx), retry.Attempts(maxRetry), retry.Delay(retryInterval), rtyErr); err != nil {
+	}, retry.Context(ctx), retry.Attempts(maxRetry), retry.Delay(retryInterval), retry.DelayType(retry.FixedDelay), rtyErr); err != nil {
 		return resTx, fmt.Errorf("failed to make sure that tx is committed: %v", err)
 	}
 
