@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/cosmos/gogoproto/proto"
@@ -45,24 +46,66 @@ func (r *RelayMsgs) IsMaxTx(msgLen, txSize uint64) bool {
 		(r.MaxTxSize != 0 && txSize > r.MaxTxSize)
 }
 
-// Send sends the messages with appropriate output
-// TODO: Parallelize? Maybe?
+// Send sends the messages with appropriate output. The src and dst batches go
+// to different chains and are built from state already committed on the
+// counterparty, so the two sides are sent concurrently: a side no longer waits
+// for the other side's commit.
 func (r *RelayMsgs) Send(ctx context.Context, src, dst Chain) {
 	logger := GetChannelPairLogger(src, dst)
+
+	var (
+		wg                   sync.WaitGroup
+		srcMsgIDs, dstMsgIDs []MsgID
+		srcOK, dstOK         bool
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		srcMsgIDs, srcOK = r.sendSide(ctx, logger, src, r.Src, "src")
+	}()
+	go func() {
+		defer wg.Done()
+		dstMsgIDs, dstOK = r.sendSide(ctx, logger, dst, r.Dst, "dst")
+	}()
+	wg.Wait()
+
+	r.Succeeded = srcOK && dstOK
+	r.SrcMsgIDs = srcMsgIDs
+	r.DstMsgIDs = dstMsgIDs
+}
+
+// sendSide submits msgs to chain in batches bounded by MaxMsgLength and
+// MaxTxSize. It returns the msg IDs (nil entries for failed batches) and
+// whether every batch succeeded.
+func (r *RelayMsgs) sendSide(ctx context.Context, logger *log.RelayLogger, chain Chain, all []sdk.Msg, side string) ([]MsgID, bool) {
 	//nolint:prealloc // can not be pre allocated
 	var (
 		msgLen, txSize uint64
 		msgs           []sdk.Msg
 	)
+	ok := true
+	msgIDs := make([]MsgID, len(all))
+	sent := 0
 
-	r.Succeeded = true
+	submit := func() {
+		logger := &log.RelayLogger{Logger: logger.With(
+			"msgs", msgsToLoggable(msgs),
+			"side", side,
+		)}
+		ids, err := chain.SendMsgs(ctx, msgs)
+		if err != nil {
+			logger.ErrorContext(ctx, "failed to send msgs", err)
+		} else {
+			logger.InfoContext(ctx, "successfully sent msgs")
+		}
+		ok = ok && (err == nil)
+		if err == nil {
+			copy(msgIDs[sent:], ids)
+		}
+		sent += len(msgs)
+	}
 
-	srcMsgIDs := make([]MsgID, len(r.Src))
-	dstMsgIDs := make([]MsgID, len(r.Dst))
-	// submit batches of relay transactions
-	maxTxCount := 0
-
-	for _, msg := range r.Src {
+	for _, msg := range all {
 		bz, err := proto.Marshal(msg)
 		if err != nil {
 			logger.ErrorContext(ctx, "failed to marshal msg", err)
@@ -73,26 +116,8 @@ func (r *RelayMsgs) Send(ctx context.Context, src, dst Chain) {
 		txSize += uint64(len(bz))
 
 		if r.IsMaxTx(msgLen, txSize) {
-			logger := &log.RelayLogger{Logger: logger.With(
-				"msgs", msgsToLoggable(msgs),
-				"side", "src",
-			)}
-
-			// Submit the transactions to src chain and update its status
-			msgIDs, err := src.SendMsgs(ctx, msgs)
-			if err != nil {
-				logger.ErrorContext(ctx, "failed to send msgs", err)
-			} else {
-				logger.InfoContext(ctx, "successfully sent msgs")
-			}
-			r.Succeeded = r.Succeeded && (err == nil)
-			if err == nil {
-				for i := range msgs {
-					srcMsgIDs[i+maxTxCount] = msgIDs[i]
-				}
-			}
+			submit()
 			// clear the current batch and reset variables
-			maxTxCount += len(msgs)
 			msgLen, txSize = 1, uint64(len(bz))
 			msgs = []sdk.Msg{}
 		}
@@ -101,89 +126,9 @@ func (r *RelayMsgs) Send(ctx context.Context, src, dst Chain) {
 
 	// submit leftover msgs
 	if len(msgs) > 0 {
-		logger := &log.RelayLogger{Logger: logger.With(
-			"msgs", msgsToLoggable(msgs),
-			"side", "src",
-		)}
-
-		msgIDs, err := src.SendMsgs(ctx, msgs)
-		if err != nil {
-			logger.ErrorContext(ctx, "failed to send msgs", err)
-		} else {
-			logger.InfoContext(ctx, "successfully sent msgs")
-		}
-		r.Succeeded = r.Succeeded && (err == nil)
-		if err == nil {
-			for i := range msgs {
-				srcMsgIDs[i+maxTxCount] = msgIDs[i]
-			}
-		}
+		submit()
 	}
-
-	// reset variables
-	msgLen, txSize = 0, 0
-	msgs = []sdk.Msg{}
-	maxTxCount = 0
-
-	for _, msg := range r.Dst {
-		bz, err := proto.Marshal(msg)
-		if err != nil {
-			logger.ErrorContext(ctx, "failed to marshal msg", err)
-			panic(err)
-		}
-
-		msgLen++
-		txSize += uint64(len(bz))
-
-		if r.IsMaxTx(msgLen, txSize) {
-			logger := &log.RelayLogger{Logger: logger.With(
-				"msgs", msgsToLoggable(msgs),
-				"side", "dst",
-			)}
-
-			// Submit the transaction to dst chain and update its status
-			msgIDs, err := dst.SendMsgs(ctx, msgs)
-			if err != nil {
-				logger.ErrorContext(ctx, "failed to send msgs", err)
-			} else {
-				logger.InfoContext(ctx, "successfully sent msgs")
-			}
-			r.Succeeded = r.Succeeded && (err == nil)
-			if err == nil {
-				for i := range msgs {
-					dstMsgIDs[i+maxTxCount] = msgIDs[i]
-				}
-			}
-			// clear the current batch and reset variables
-			maxTxCount += len(msgs)
-			msgLen, txSize = 1, uint64(len(bz))
-			msgs = []sdk.Msg{}
-		}
-		msgs = append(msgs, msg)
-	}
-
-	// submit leftover msgs
-	if len(msgs) > 0 {
-		logger := &log.RelayLogger{Logger: logger.With(
-			"msgs", msgsToLoggable(msgs),
-			"side", "dst",
-		)}
-
-		msgIDs, err := dst.SendMsgs(ctx, msgs)
-		if err != nil {
-			logger.ErrorContext(ctx, "failed to send msgs", err)
-		} else {
-			logger.InfoContext(ctx, "successfully sent msgs")
-		}
-		r.Succeeded = r.Succeeded && (err == nil)
-		if err == nil {
-			for i := range msgs {
-				dstMsgIDs[i+maxTxCount] = msgIDs[i]
-			}
-		}
-	}
-	r.SrcMsgIDs = srcMsgIDs
-	r.DstMsgIDs = dstMsgIDs
+	return msgIDs, ok
 }
 
 func msgsToLoggable(msgs []sdk.Msg) []string {
