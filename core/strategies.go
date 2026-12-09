@@ -56,12 +56,21 @@ type StrategyCfg struct {
 	// If set, executions of acknowledgePacket are always skipped on the dst chain
 	// Also `UnrelayedAcknowledgements` returns zero packets for the dst chain.
 	DstNoack bool `json:"dst-noack" yaml:"dst-noack"`
+
+	// Maximum number of msgs and of marshaled bytes per relay transaction
+	// (zero: no limit). Bigger batches are split into several transactions,
+	// sent in order, so a backlog never exceeds the block gas or body limits.
+	MaxMsgLength uint64 `json:"max-msg-length,omitempty" yaml:"max-msg-length,omitempty"`
+	MaxTxSize    uint64 `json:"max-tx-size,omitempty" yaml:"max-tx-size,omitempty"`
 }
 
 func GetStrategy(cfg StrategyCfg) (StrategyI, error) {
 	switch cfg.Type {
 	case "naive":
-		return NewNaiveStrategy(cfg.SrcNoack, cfg.DstNoack), nil
+		st := NewNaiveStrategy(cfg.SrcNoack, cfg.DstNoack)
+		st.MaxMsgLength = cfg.MaxMsgLength
+		st.MaxTxSize = cfg.MaxTxSize
+		return st, nil
 	default:
 		return nil, fmt.Errorf("unknown strategy type '%v'", cfg.Type)
 	}
