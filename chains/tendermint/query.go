@@ -28,6 +28,7 @@ import (
 	ibcexported "github.com/cosmos/ibc-go/v8/modules/core/exported"
 	"github.com/hyperledger-labs/yui-relayer/core"
 	otelcodes "go.opentelemetry.io/otel/codes"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -303,25 +304,40 @@ func (c *Chain) QueryUnfinalizedRelayAcknowledgements(ctx core.QueryContext, cou
 		return nil, fmt.Errorf("failed to query counterparty for unreceived acknowledgements: error=%w height=%v", err, counterpartyCtx.Height())
 	}
 
-	var packets core.PacketInfoList
-	for _, seq := range seqs {
-		packet, rpHeight, err := c.queryReceivedPacket(ctx, seq)
-		if err != nil {
-			return nil, fmt.Errorf("failed to query received packet: error=%w height=%v", err, ctx.Height())
-		}
-		ack, _, err := c.queryWrittenAcknowledgement(ctx, seq)
-		if err != nil {
-			return nil, fmt.Errorf("failed to query written acknowledgement: error=%w height=%v", err, ctx.Height())
-		}
-		packets = append(packets, &core.PacketInfo{
-			Packet:          *packet,
-			Acknowledgement: ack,
-			EventHeight:     rpHeight,
+	// each ack costs two tx searches (~50 ms each); they are independent, so
+	// they run in parallel (bounded) and the result keeps the order of seqs
+	packets := make(core.PacketInfoList, len(seqs))
+	eg, egCtx := errgroup.WithContext(ctx.Context())
+	eg.SetLimit(maxParallelTxSearches)
+	qctx := core.NewQueryContext(egCtx, ctx.Height())
+	for i, seq := range seqs {
+		eg.Go(func() error {
+			packet, rpHeight, err := c.queryReceivedPacket(qctx, seq)
+			if err != nil {
+				return fmt.Errorf("failed to query received packet: error=%w height=%v", err, ctx.Height())
+			}
+			ack, _, err := c.queryWrittenAcknowledgement(qctx, seq)
+			if err != nil {
+				return fmt.Errorf("failed to query written acknowledgement: error=%w height=%v", err, ctx.Height())
+			}
+			packets[i] = &core.PacketInfo{
+				Packet:          *packet,
+				Acknowledgement: ack,
+				EventHeight:     rpHeight,
+			}
+			return nil
 		})
+	}
+	if err := eg.Wait(); err != nil {
+		return nil, err
 	}
 
 	return packets, nil
 }
+
+// maxParallelTxSearches bounds the concurrent tx searches of
+// QueryUnfinalizedRelayAcknowledgements against the chain RPC.
+const maxParallelTxSearches = 16
 
 // querySentPacket finds a SendPacket event corresponding to `seq` and returns the packet in it
 func (c *Chain) querySentPacket(ctx core.QueryContext, seq uint64) (*chantypes.Packet, clienttypes.Height, error) {
